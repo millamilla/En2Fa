@@ -1,8 +1,9 @@
-#Requires AutoHotkey v2.0
+﻿#Requires AutoHotkey v2.0
 #SingleInstance Force
 #Warn
 #Hotstring O
 #Hotstring NoMouse
+#ClipboardTimeout 3000
 
 ; ===============================================================
 ; Config Management
@@ -58,6 +59,18 @@ class Config {
         IniWrite(value ? "1" : "0", this.FileName, "Settings", "AutoSwitch2")
     }
     
+    static ReadDigitsOnly() {
+        if FileExist(this.FileName) {
+            value := IniRead(this.FileName, "Settings", "DigitsOnly", "1")
+            return (value = "1")
+        }
+        return true
+    }
+    
+    static WriteDigitsOnly(value) {
+        IniWrite(value ? "1" : "0", this.FileName, "Settings", "DigitsOnly")
+    }
+    
     static IsFirstRun() {
         if FileExist(this.FileName) {
             firstRun := IniRead(this.FileName, "Settings", "FirstRun", "1")
@@ -78,6 +91,7 @@ CurrentHotkey := Config.ReadHotkey()
 CurrentHotkey2 := Config.ReadHotkey2()
 AutoSwitchLanguage := Config.ReadAutoSwitch()
 AutoSwitchLanguage2 := Config.ReadAutoSwitch2()
+DigitsOnly := Config.ReadDigitsOnly()
 HotkeysEnabled := true
 
 ; تنظیم آیکون‌ها با پشتیبانی از FileInstall برای exe
@@ -246,7 +260,6 @@ ToggleHotkeys() {
         EnableAllHotkeys()
         ; 2. فعال کردن مجدد میان‌بر‌های متنی
         ShortcutManager.LoadAndEnable()
-        
         HotkeysEnabled := true
 
         ; تغییر آیکون به حالت فعال
@@ -293,6 +306,22 @@ SetCustomTrayIcon() {
 GetKeyMap() {
     static map := BuildKeyMap()
     return map
+}
+
+; همان نقشه کلید بدون نگاشت ارقام (برای حالت «تبدیل عدد در صورت انتخاب تکی»
+; وقتی متن انتخابی فقط شامل اعداد نیست: حروف تبدیل شوند ولی ارقام دست‌نخورده بمانند)
+GetKeyMapNoDigits() {
+    static map := BuildKeyMapNoDigits()
+    return map
+}
+
+BuildKeyMapNoDigits() {
+    m := BuildKeyMap()
+    for d in ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9",
+              "۰", "۱", "۲", "۳", "۴", "۵", "۶", "۷", "۸", "۹"] {
+        m.Delete(d)
+    }
+    return m
 }
 
 BuildKeyMap() {
@@ -484,7 +513,22 @@ GetEnglishContextChar(char) {
     return contextMap.Has(char) ? contextMap[char] : char
 }
 
-GetPersianContextChar(char) {
+; آیا متن فقط شامل ارقام است؟ (ارقام لاتین یا فارسی)
+IsDigitsOnly(text) {
+    t := Trim(text)
+    if (t = "")
+        return false
+    Loop Parse t {
+        code := Ord(A_LoopField)
+        if (code < 0x30 || code > 0x39) {
+            if (code < 0x06F0 || code > 0x06F9)
+                return false
+        }
+    }
+    return true
+}
+
+GetPersianContextChar(char) {    
     static contextMap := Map(
         "[", "O", "]", "I", "\", "P",
         ",", "U", ";", ";", "'", "'", "``", "'"
@@ -531,9 +575,60 @@ transformText(text, map, defaultLang := "") {
     return result
 }
 
+; بررسی اینکه چسباندن واقعاً متن را جایگزین کرده یا فقط درج کرده است.
+; بیشتر ویرایشگرها وقتی انتخابی نیست، با Ctrl+C کل سطر را کپی می‌کنند؛
+; پس می‌توانیم سطر جاری را بخوانیم و با متن مورد انتظار مقایسه کنیم.
+; اگر برنامه چیزی کپی نکند، نمی‌توانیم بررسی کنیم و نتیجه را مثبت فرض می‌کنیم.
+LineLooksReplaced(expected) {
+    A_Clipboard := ""
+    SendInput("^c")
+    if (!ClipWait(0.3))
+        return true
+    got := StrReplace(A_Clipboard, "`r", "")
+    got := StrReplace(got, "`n", "")
+    return (Trim(got) = expected)
+}
+
 ShowMessage(msg, duration) {
     ToolTip(msg)
     SetTimer(() => ToolTip(), -duration)
+}
+
+; تغییر عنوان دکمه‌های بله/خیر در MsgBox به فارسی.
+; پنجره پیام سیستمی است، پس عنوان دکمه‌ها باید پس از ساخته‌شدن پنجره تغییر داده شود.
+RenameMsgBoxButtons(*) {
+    static labels := ["بله", "خیر"]
+    hwnd := WinExist("A")
+    if (!hwnd)
+        return
+    try {
+        if (WinGetClass(hwnd) != "#32770")
+            return
+    } catch {
+        return
+    }
+    idx := 1
+    try ctrlList := WinGetControls(hwnd)
+    for ctrl in ctrlList {
+        if (idx > labels.Length)
+            break
+        try {
+            if (WinGetClass(ctrl.Hwnd) = "Button") {
+                ControlSetText(labels[idx], ctrl.Hwnd)
+                idx++
+            }
+        }
+    }
+}
+
+; نمایش پنجره پیام بله/خیر با عنوان فارسی (مقدار بازگشتی همچنان Yes/No است)
+AskYesNo(text, title, options) {
+    SetTimer(RenameMsgBoxButtons, 30)
+    try {
+        return MsgBox(text, title, options)
+    } finally {
+        SetTimer(RenameMsgBoxButtons, 0)
+    }
 }
 
 DetectTextLanguage(text) {
@@ -611,13 +706,9 @@ transformHotkey() {
             A_Clipboard := ""
             SendInput("^c")
             if (!ClipWait(clipTimeout)) {
-                A_Clipboard := ""
-                SendInput("^a^c")
-                if (!ClipWait(clipTimeout)) {
-                    A_Clipboard := oldClipboard
-                    ShowMessage("❌ متن یافت نشد", 1000)
-                    return
-                }
+                A_Clipboard := oldClipboard
+                ShowMessage("❌ متن یافت نشد", 1000)
+                return
             }
             text := A_Clipboard
         }
@@ -631,29 +722,84 @@ transformHotkey() {
             restOfText := SubStr(text, 2)
             text := StrLower(firstChar) . restOfText
         }
-        spaceCount := 0
+        trailingSpaces := ""
         if (RegExMatch(text, " +$", &match)) {
-            spaceCount := StrLen(match[0])
+            trailingSpaces := match[0]
         }
         trimmedText := Trim(text)
         if (trimmedText == "") {
             A_Clipboard := oldClipboard
             return
         }
+        ; در حالت «تبدیل عدد در صورت انتخاب تکی»:
+        ;   - اگر متن فقط عدد باشد  -> فقط ارقام تبدیل می‌شوند و چیدمان صفحه‌کلید عوض نمی‌شود
+        ;   - اگر متن عددی نباشد    -> حروف تبدیل می‌شوند ولی ارقام بدون تغییر می‌مانند
+        ; در غیر این صورت (تیک نخورده) رفتار کاملاً معمول قبلی است.
+        digitsOnlySel := DigitsOnly && IsDigitsOnly(trimmedText)
+        useMap := (DigitsOnly && !digitsOnlySel) ? GetKeyMapNoDigits() : GetKeyMap()
         ; تشخیص زبان یک بار قبل از تبدیل
         lang := DetectTextLanguage(trimmedText)
-        converted := transformText(trimmedText, GetKeyMap(), lang)
-        A_Clipboard := converted
-        if (ClipWait(0.5)) {
-            SendInput("^v")
-            Sleep(pasteDelay)
+        converted := transformText(trimmedText, useMap, lang)
+
+        ; فاصله‌های انتهایی داخل متن چسبانده‌شده حفظ می‌شوند
+        eol := ""
+        if (RegExMatch(text, "(\r\n|\r|\n)$", &eolMatch))
+            eol := eolMatch[0]
+
+        ; ویرایشگرهایی مثل VSCode وقتی هیچ انتخابی وجود ندارد، با Ctrl+C کل سطر را
+        ; همراه با شکست سطر کپی می‌کنند. نشانه‌ی این حالت، وجود شکست سطر در انتهای
+        ; متن کپی‌شده است؛ در این حالت قبل از چسباندن، سطر را صریحاً انتخاب می‌کنیم
+        ; تا متن جایگزین شود نه اینکه کنار متن قبلی درج گردد
+        retriedReplace := false
+        if (!isLineSelected && eol != "") {
+            SendInput("{Home}")
+            SendInput("+{End}")
+            Sleep(30)
+            isLineSelected := true
+            retriedReplace := true
         }
-        if (spaceCount > 0) {
-            Loop spaceCount {
-                SendInput("{Space}")
+
+        A_Clipboard := converted . trailingSpaces
+        if (isAutoCorrectApp) {
+            if (ClipWait(0.5)) {
+                SendInput("^v")
+                Sleep(pasteDelay)
             }
+        } else {
+            SendText(converted . trailingSpaces)
+            Sleep(30)
         }
-        if (isLineSelected && isAutoCorrectApp) {
+        ; بررسی نهایی: اگر چسباندن باز هم متن را درج کرده باشد، این بار بدون Ctrl+Z
+        ; کل سطر را انتخاب می‌کنیم تا همان متن روی سطر بنشیند
+        if (!retriedReplace && !isLineSelected && !LineLooksReplaced(converted)) {
+            SendInput("{Home}")
+            SendInput("+{End}")
+            Sleep(30)
+            if (isAutoCorrectApp) {
+                A_Clipboard := converted . trailingSpaces
+                if (ClipWait(0.5)) {
+                    SendInput("^v")
+                    Sleep(pasteDelay)
+                }
+            } else {
+                SendText(converted . trailingSpaces)
+                Sleep(30)
+            }
+            retriedReplace := true
+        }
+        ; در Word انتخابِ کل سطر با Home+End پاراگراف‌مارک را هم در بر می‌گیرد و
+        ; چسباندن متن ساده آن را حذف می‌کند، پس یک Enter تایپ می‌کنیم تا سطر بعدی بماند.
+        ; این اصلاح به وجود یا عدم وجود شکست سطر در متن کپی‌شده ربطی ندارد؛ ملاک فقط
+        ; این است که خودمان کل سطر را انتخاب کرده باشیم، چون در حالت انتخاب دستیِ
+        ; کاربر هم پاراگراف‌مارک با چسباندن حذف می‌شود
+        if ((isLineSelected || retriedReplace) && isAutoCorrectApp && !digitsOnlySel) {
+            SendInput("{Enter}")
+            ; در پاراگراف راست‌چین، کلیدهای چپ/راست بصری عمل می‌کنند؛
+            ; Up و End منطقی‌اند و مکان‌نما را به انتهای سطر تبدیل‌شده می‌برند
+            SendInput("{Up}")
+            SendInput("{End}")
+        }
+        if ((isLineSelected || retriedReplace) && isAutoCorrectApp && !digitsOnlySel) {
             isPersian := RegExMatch(converted, "[\x{0600}-\x{06FF}]")
             if (isPersian) {
                 SendInput("{RCtrl down}{RShift down}{RShift up}{RCtrl up}")
@@ -661,15 +807,24 @@ transformHotkey() {
                 SendInput("{LCtrl down}{LShift down}{LShift up}{LCtrl up}")
             }
         }
-        if (AutoSwitchLanguage) {
+        ; چون خودمان سطر را انتخاب کرده بودیم، مکان‌نما باید در انتهای همان سطر بنشیند
+        if (isLineSelected || retriedReplace)
+            SendInput("{End}")
+
+        if (AutoSwitchLanguage && !digitsOnlySel) {
             SendInput("{Alt down}{Shift down}{Shift up}{Alt up}")
         }
         Sleep(100)
         ShowMessage("✅ متن تبدیل شد", 700)
+    } catch as err {
+        ShowMessage("❌ خطا در تبدیل: " err.Message, 2000)
     } finally {
-        ; بازیابی کلیپ‌بورد در finally
-        A_Clipboard := oldClipboard
+        ; اول پرچم قفل آزاد می‌شود تا در صورت خطای کلیپ‌بورد، تابع برای همیشه قفل نماند
         isRunning := false
+        ; بازیابی کلیپ‌بورد فقط اگر مقدار قبلی واقعاً خوانده شده باشد
+        if (IsSet(oldClipboard)) {
+            try A_Clipboard := oldClipboard
+        }
     }
 }
 
@@ -698,11 +853,16 @@ transformLastWord() {
         }
         isChrome := InStr(activeClass, "Chrome_WidgetWin_1")
         isWord := InStr(activeClass, "OpusApp") || InStr(activeClass, "Word")
+        isAutoCorrectApp := isWord || InStr(activeClass, "PowerPoint")
+            || InStr(activeClass, "PP12FrameClass") || InStr(activeClass, "Outlook")
+            || InStr(activeClass, "rctrl_renwnd32") || InStr(activeClass, "OneNote")
+            || InStr(activeClass, "Framework::CFrame")
         pasteDelay := isWord ? 400 : (isChrome ? 200 : 50)
         oldClipboard := A_Clipboard
         A_Clipboard := ""
         SendInput("^c")
         wasFullSelect := false
+        trailingEol := false
         if (!ClipWait(0.5)) {
             SendInput("+{Home}")
             A_Clipboard := ""
@@ -715,6 +875,13 @@ transformLastWord() {
             wasFullSelect := true
         }
         fullText := A_Clipboard
+        ; ویرایشگرهایی مثل VSCode وقتی هیچ انتخابی نیست، با Ctrl+C کل سطر را همراه با
+        ; شکست سطر کپی می‌کنند؛ در این حالت انتخابی وجود ندارد و چسباندن، متن را درج
+        ; می‌کند نه جایگزین. پس آن را انتخابِ کامل حساب نمی‌کنیم
+        if (RegExMatch(fullText, "(\r\n|\r|\n)$")) {
+            wasFullSelect := false
+            trailingEol := true
+        }
         fullText := StrReplace(fullText, "`r", "")
         fullText := StrReplace(fullText, "`n", "")
         trailingSpaces := ""
@@ -731,14 +898,24 @@ transformLastWord() {
         }
         if (lastWord == "") {
             A_Clipboard := oldClipboard
-            if (!wasFullSelect)
+            if (!wasFullSelect && !trailingEol)
                 SendInput("{Right}")
             return
         }
         ; تشخیص زبان یک بار قبل از تبدیل
         lang := DetectTextLanguage(lastWord)
         converted := transformText(lastWord, GetKeyMap(), lang)
-        if (wasFullSelect) {
+        if (trailingEol) {
+            ; در VSCode انتخابی وجود ندارد و فقط کل سطر کپی شده بود، پس کل سطر را
+            ; انتخاب می‌کنیم تا متن تبدیل‌شده جایگزین شود نه اینکه کنار متن قبلی بنشیند
+            SendInput("{Home}")
+            SendInput("+{End}")
+            Sleep(30)
+            A_Clipboard := prefix . converted
+            if (ClipWait(0.5)) {
+                SendInput("^v")
+            }
+        } else if (wasFullSelect) {
             A_Clipboard := prefix . converted
             if (ClipWait(0.5)) {
                 SendInput("^v")
@@ -752,6 +929,14 @@ transformLastWord() {
             }
         }
         Sleep(pasteDelay)
+        ; در Word وقتی کل متن یک پاراگراف انتخاب و Backspace می‌شود، پاراگراف‌مارک
+        ; هم حذف می‌شود و سطر بعدی بالا می‌آید؛ پس یک Enter می‌زنیم و مکان‌نما را
+        ; به انتهای سطرِ تبدیل‌شده برمی‌گردانیم
+        if (!wasFullSelect && !trailingEol && isAutoCorrectApp) {
+            SendInput("{Enter}")
+            SendInput("{Up}")
+            SendInput("{End}")
+        }
         if (trailingSpaces != "") {
             SendInput("{Raw}" . trailingSpaces)
         }
@@ -759,9 +944,13 @@ transformLastWord() {
             SendInput("{Alt down}{Shift down}{Shift up}{Alt up}")
         }
         Sleep(150)
+    } catch as err {
+        ShowMessage("❌ خطا در تبدیل: " err.Message, 2000)
     } finally {
-        A_Clipboard := oldClipboard
         isRunning := false
+        if (IsSet(oldClipboard)) {
+            try A_Clipboard := oldClipboard
+        }
     }
 }
 
@@ -823,7 +1012,7 @@ CreateTrayMenu() {
 ; Settings Dialog
 ; ===============================================================
 ShowSettingsDialog() {
-    global CurrentHotkey, CurrentHotkey2, AutoSwitchLanguage, AutoSwitchLanguage2
+    global CurrentHotkey, CurrentHotkey2, AutoSwitchLanguage, AutoSwitchLanguage2, DigitsOnly
     SettingsGui := Gui("+AlwaysOnTop", "تنظیمات")
     SettingsGui.SetFont("s10", "Segoe UI")
     SettingsGui.AddText("w400 Right Section", ":میان‌بر اول (برای تبدیل کل سطر یا متن انتخاب شده)")
@@ -832,6 +1021,8 @@ ShowSettingsDialog() {
     btnChange1.OnEvent("Click", (*) => ShowHotkeyDialog(1, txtHotkey1, SettingsGui))
     chkSwitch1 := SettingsGui.AddCheckbox("w400 Right Checked" . (AutoSwitchLanguage ? "" : "0"), "تغییر خودکار زبان پس از زدن میان‌بر")
     chkSwitch1.OnEvent("Click", (*) => SaveAutoSwitch(1, chkSwitch1.Value))
+    chkDigits := SettingsGui.AddCheckbox("w400 Right Checked" . (DigitsOnly ? "" : "0"), "تبدیل عدد در صورت انتخاب تکی")
+    chkDigits.OnEvent("Click", (*) => SaveDigitsOnly(chkDigits.Value))
     SettingsGui.AddText("w400 Right", "")
     SettingsGui.AddText("w400 Right 0x10")
     SettingsGui.AddText("w400 Right", "")
@@ -848,7 +1039,7 @@ ShowSettingsDialog() {
     chkStartup.OnEvent("Click", (*) => ToggleStartupFromSettings(chkStartup))
     SettingsGui.AddText("w400 Right", "")
     btnReset := SettingsGui.AddButton("w200", "بازگشت به تنظیمات پیش‌فرض")
-    btnReset.OnEvent("Click", (*) => ResetToDefaults(SettingsGui, txtHotkey1, txtHotkey2, chkSwitch1, chkSwitch2))
+    btnReset.OnEvent("Click", (*) => ResetToDefaults(SettingsGui, txtHotkey1, txtHotkey2, chkSwitch1, chkSwitch2, chkDigits))
     SettingsGui.txtHotkey1 := txtHotkey1
     SettingsGui.txtHotkey2 := txtHotkey2
     SettingsGui.OnEvent("Escape", (*) => SettingsGui.Destroy())
@@ -856,9 +1047,9 @@ ShowSettingsDialog() {
     SettingsGui.Show()
 }
 
-ResetToDefaults(guiObj, txt1, txt2, chk1, chk2) {
-    global CurrentHotkey, CurrentHotkey2, AutoSwitchLanguage, AutoSwitchLanguage2
-    result := MsgBox("آیا مطمئن هستید که می‌خواهید به تنظیمات پیش‌فرض بازگردید؟", "تایید", "0x24 Owner" . guiObj.Hwnd)
+ResetToDefaults(guiObj, txt1, txt2, chk1, chk2, chkDigits) {
+    global CurrentHotkey, CurrentHotkey2, AutoSwitchLanguage, AutoSwitchLanguage2, DigitsOnly
+    result := AskYesNo("آیا مطمئن هستید که می‌خواهید به تنظیمات پیش‌فرض بازگردید؟", "تایید", "0x24 Owner" guiObj.Hwnd)
     if (result = "Yes") {
         try Hotkey(CurrentHotkey, "Off")
         try Hotkey(CurrentHotkey2, "Off")
@@ -866,10 +1057,12 @@ ResetToDefaults(guiObj, txt1, txt2, chk1, chk2) {
         CurrentHotkey2 := "F9"
         AutoSwitchLanguage := true
         AutoSwitchLanguage2 := false
+        DigitsOnly := true
         Config.WriteHotkey("F8")
         Config.WriteHotkey2("F9")
         Config.WriteAutoSwitch(true)
         Config.WriteAutoSwitch2(false)
+        Config.WriteDigitsOnly(true)
         SetupHotkey("F8")
         SetupHotkey2("F9")
         if (!HotkeysEnabled) {
@@ -879,8 +1072,15 @@ ResetToDefaults(guiObj, txt1, txt2, chk1, chk2) {
         txt2.Value := FormatHotkeyDisplay("F9") . " :میان‌بر فعلی"
         chk1.Value := 1
         chk2.Value := 0
-        ShowMessage("✅ تنظیمات به حالت پیش‌فرض بازگشت", 1500)
+        chkDigits.Value := 1
+        ShowMessage("✅ تنظیمات به حالت پیش‌فرض برگشت", 1500)
     }
+}
+
+SaveDigitsOnly(value) {
+    global DigitsOnly
+    DigitsOnly := value
+    Config.WriteDigitsOnly(value)
 }
 
 SaveAutoSwitch(switchNum, value) {
@@ -1143,7 +1343,7 @@ ShowAboutDialog() {
     AboutGui := Gui("+AlwaysOnTop", "درباره")
     AboutGui.SetFont("s10", "Segoe UI")
 
-    AboutGui.AddText("w350 Left", "v2.0 by mehdi.mahmoudi@gmail.com")
+    AboutGui.AddText("w350 Left", "v2.1 by mehdi.mahmoudi@gmail.com")
     btnOK := AboutGui.AddButton("w100 y+20 Default", "متوجه شدم")
     btnOK.OnEvent("Click", (*) => AboutGui.Destroy())
     AboutGui.OnEvent("Escape", (*) => AboutGui.Destroy())
@@ -1947,6 +2147,7 @@ static EditDialog(parentGui, lv, short, repl, isDate := false, dateFormat := "")
     dlg.SetFont("s10", "Segoe UI")
     
     displayShort := this.EncodeShortcut(short)
+    dlg.origShort := short
     
     ; ========================================
     ; ردیف 1: میان‌بر
@@ -2149,20 +2350,30 @@ static ValidateShortcut(ed) {
         ; -----------------------------------------------------------
         ; بررسی میان‌بر تکراری
         ; -----------------------------------------------------------
-items := this.GetAllShortcuts()
+        origShort := dlg.HasProp("origShort") ? dlg.origShort : ""
 
-for item in items {
-    if (item.short = short && item.repl != repl) {
-        result := MsgBox(
-            "میان‌بر تکراری است، آیا می‌خواهید آن را جایگزین کنید؟",
-            "تکرار",
-            "4 0x40000 Owner" . dlg.Hwnd   ; 4 = Yes/No
-        )
-        if (result != "Yes")   ; اگر کاربر "بله" را انتخاب نکند (یعنی "خیر" یا "انصراف" را بزند)
-            return
-        break
-    }
-}
+        items := this.GetAllShortcuts()
+
+        for item in items {
+            ; اگر همان میان‌برِ در حال ویرایش است نیازی به تأیید نیست
+            if (item.short = short && short != origShort && item.repl != repl) {
+                result := AskYesNo(
+                    "میان‌بر تکراری است، آیا می‌خواهید آن را جایگزین کنید؟",
+                    "تکرار",
+                    "4 0x40000 Owner" dlg.Hwnd
+                )
+                if (result != "Yes")   ; اگر کاربر "بله" را انتخاب نکند (یعنی "خیر" یا "انصراف" را بزند)
+                    return
+                break
+            }
+        }
+
+        ; -----------------------------------------------------------
+        ; حذف نسخه قبلی در صورت تغییر خود میان‌بر
+        ; -----------------------------------------------------------
+        if (origShort != "" && origShort != short) {
+            this.DeleteShortcutFromIni(origShort)
+        }
 
         ; -----------------------------------------------------------
         ; ذخیره
